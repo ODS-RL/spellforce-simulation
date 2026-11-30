@@ -26,6 +26,7 @@ from ..core.constants import (
 )
 from ..core.models import CharacterBuild
 from ..core.rules import RulesEngine
+from ..io.savegame import SavegameHandler, SavegameMetadata
 from .theme import (
     FONT_BOLD,
     FONT_HEADER,
@@ -262,23 +263,41 @@ class SpellForceSimulatorApp(tk.Tk):
     def _init_styles(self):
         style = ttk.Style(self)
         style.theme_use("clam")
+
+        # Completely flat notebook container (removes coarse 3D white/gray tab bevels)
         style.configure(
             "TNotebook",
             background=THEME["bg_dark"],
-            relief=GUI_RELIEF,
             borderwidth=0,
+            tabmargins=[4, 4, 4, 0],
         )
         style.configure(
             "TNotebook.Tab",
             background=THEME["bg_medium"],
             foreground=THEME["text_secondary"],
-            padding=[12, 5],
+            padding=[14, 5],
             font=FONT_BOLD,
+            relief="flat",
+            borderwidth=0,
+            bordercolor=THEME["bg_dark"],
+            darkcolor=THEME["bg_medium"],
+            lightcolor=THEME["bg_medium"],
         )
         style.map(
             "TNotebook.Tab",
-            background=[("selected", THEME["bg_card"])],
-            foreground=[("selected", THEME["accent"])],
+            background=[
+                ("selected", THEME["bg_card"]),
+                ("active", THEME["bg_hover"]),
+            ],
+            foreground=[
+                ("selected", THEME["accent"]),
+                ("active", THEME["text_primary"]),
+            ],
+            relief=[("selected", "flat"), ("!selected", "flat")],
+            bordercolor=[
+                ("selected", THEME["accent"]),
+                ("!selected", THEME["bg_dark"]),
+            ],
         )
 
         # Dark Theme Scrollbar Configuration (Removes coarse light/white OS scrollbar)
@@ -318,6 +337,13 @@ class SpellForceSimulatorApp(tk.Tk):
         self.opt_tab = tk.Frame(self.notebook, bg=THEME["bg_dark"])
         self.notebook.add(self.opt_tab, text="Optimizer & Diagnostics")
         self._build_optimizer_tab()
+
+        # Tab 3: Savegame Editor View
+        self.save_tab = tk.Frame(self.notebook, bg=THEME["bg_dark"])
+        self.notebook.add(self.save_tab, text="Savegame Editor")
+        self.loaded_save_metadata: Optional[SavegameMetadata] = None
+        self.loaded_save_build: Optional[CharacterBuild] = None
+        self._build_savegame_tab()
 
     def _build_simulator_tab(self):
         self.sim_tab.columnconfigure(0, weight=11)
@@ -1044,6 +1070,8 @@ class SpellForceSimulatorApp(tk.Tk):
         selected_tab = self.notebook.tab(self.notebook.select(), "text")
         if selected_tab == "Optimizer & Diagnostics":
             self._render_optimizer_charts()
+        elif selected_tab == "Savegame Editor":
+            self._render_savegame_tab()
 
     def _step_stat(self, attr: str, delta: int):
         curr_invested = self.current_build.invested_attributes[attr]
@@ -1709,6 +1737,330 @@ class SpellForceSimulatorApp(tk.Tk):
         self.canvas_widget = FigureCanvasTkAgg(fig, master=self.chart_container)
         self.canvas_widget.draw()
         self.canvas_widget.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+    # --- Savegame Editor Component ---
+
+    def _build_savegame_tab(self):
+        self.save_tab.columnconfigure(0, weight=1)
+        self.save_tab.columnconfigure(1, weight=1)
+        self.save_tab.rowconfigure(1, weight=1)
+
+        # 1. Top Control Bar
+        save_bar = tk.Frame(
+            self.save_tab, bg=THEME["bg_medium"], pady=6, padx=10
+        )
+        save_bar.grid(row=0, column=0, columnspan=2, sticky="ew")
+
+        RoundedButton(
+            save_bar,
+            text="📂 Load .SAV",
+            width=95,
+            bg_color=THEME["accent"],
+            hover_color=THEME["accent_hover"],
+            command=self._load_savegame_file,
+        ).pack(side=tk.LEFT, padx=3)
+
+        RoundedButton(
+            save_bar,
+            text="💉 Inject Build",
+            width=100,
+            bg_color="#1e4e2e",
+            hover_color="#2a6d41",
+            command=self._inject_into_savegame,
+        ).pack(side=tk.LEFT, padx=3)
+
+        RoundedButton(
+            save_bar,
+            text="💾 Save As New",
+            width=105,
+            bg_color=THEME["bg_hover"],
+            hover_color=THEME["border"],
+            command=self._save_as_new_savegame,
+        ).pack(side=tk.LEFT, padx=3)
+
+        RoundedButton(
+            save_bar,
+            text="📥 Save ➔ Sim",
+            width=100,
+            bg_color=THEME["bg_hover"],
+            hover_color=THEME["border"],
+            command=self._import_save_to_simulator,
+        ).pack(side=tk.LEFT, padx=3)
+
+        self.unequip_var = tk.BooleanVar(value=True)
+        chk_unequip = tk.Checkbutton(
+            save_bar,
+            text="Unequip Gear (Safe)",
+            variable=self.unequip_var,
+            bg=THEME["bg_medium"],
+            fg=THEME["text_primary"],
+            selectcolor=THEME["bg_dark"],
+            activebackground=THEME["bg_medium"],
+            activeforeground=THEME["accent"],
+            font=FONT_REGULAR,
+        )
+        chk_unequip.pack(side=tk.LEFT, padx=10)
+
+        self.lbl_save_status = tk.Label(
+            save_bar,
+            text="No savegame loaded",
+            bg=THEME["bg_medium"],
+            fg=THEME["text_muted"],
+            font=FONT_BOLD,
+        )
+        self.lbl_save_status.pack(side=tk.RIGHT, padx=10)
+
+        # 2. Left Column: Target Build (From Simulator)
+        left_frame = tk.LabelFrame(
+            self.save_tab,
+            text=" Target Build (Simulator Profile) ",
+            bg=THEME["bg_card"],
+            fg=THEME["accent"],
+            font=FONT_HEADER,
+            padx=8,
+            pady=6,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=THEME["border"],
+        )
+        left_frame.grid(row=1, column=0, sticky="nsew", padx=4, pady=4)
+
+        self.txt_sim_preview = tk.Text(
+            left_frame,
+            bg=THEME["bg_dark"],
+            fg=THEME["text_secondary"],
+            font=FONT_MONO,
+            wrap="word",
+            relief="flat",
+            padx=8,
+            pady=8,
+        )
+        self.txt_sim_preview.pack(fill=tk.BOTH, expand=True)
+
+        # 3. Right Column: Existing Savegame Build
+        right_frame = tk.LabelFrame(
+            self.save_tab,
+            text=" Current Savegame State (Loaded .SAV) ",
+            bg=THEME["bg_card"],
+            fg=THEME["accent"],
+            font=FONT_HEADER,
+            padx=8,
+            pady=6,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=THEME["border"],
+        )
+        right_frame.grid(row=1, column=1, sticky="nsew", padx=4, pady=4)
+
+        self.txt_save_preview = tk.Text(
+            right_frame,
+            bg=THEME["bg_dark"],
+            fg=THEME["text_secondary"],
+            font=FONT_MONO,
+            wrap="word",
+            relief="flat",
+            padx=8,
+            pady=8,
+        )
+        self.txt_save_preview.pack(fill=tk.BOTH, expand=True)
+
+    def _render_savegame_tab(self):
+        """Refreshes the dual-column comparison view."""
+        # 1. Render Left Column (Simulator Target Build)
+        sim_lines = [
+            f"=== TARGET PROFILE: {self.current_build.name} ===",
+            f"Character Level: {self.current_build.level}",
+            "",
+            "--- Primary Attributes (Invested Points) ---",
+        ]
+        for attr in ATTRIBUTES:
+            inv = self.current_build.invested_attributes.get(attr, 0)
+            tot = BASE_ATTRIBUTE_VALUE + inv
+            sim_lines.append(f"  • {attr:<13}: {tot:<3} (+{inv})")
+
+        sim_lines.append("\n--- Trained Major Schools ---")
+        for sch, r in self.current_build.schools.items():
+            if r > 0:
+                sim_lines.append(f"  • {sch:<20}: Rank {r}")
+
+        sim_lines.append("\n--- Trained Specializations ---")
+        for sp, r in self.current_build.specializations.items():
+            if r > 0:
+                sim_lines.append(f"  • {sp:<20}: Rank {r}")
+
+        self.txt_sim_preview.delete("1.0", tk.END)
+        self.txt_sim_preview.insert(tk.END, "\n".join(sim_lines))
+
+        # 2. Render Right Column (Loaded Savegame)
+        if not self.loaded_save_metadata:
+            self.txt_save_preview.delete("1.0", tk.END)
+            self.txt_save_preview.insert(
+                tk.END,
+                "No .SAV file loaded.\nClick '📂 Load .SAV' to select a character save file.",
+            )
+            return
+
+        meta = self.loaded_save_metadata
+        save_lines = [
+            f"=== SAVEGAME AVATAR: {meta.profile_name} ===",
+            f"File: {os.path.basename(meta.filepath)}",
+            f"Level: {meta.level} | Experience: {meta.experience:,} XP",
+            f"Engine Anchor (P): 0x{meta.anchor_p:04X}",
+            "",
+            "--- Primary Attributes (Binary Order) ---",
+        ]
+        for stat_name, val in meta.stats.items():
+            save_lines.append(
+                f"  • {stat_name:<13}: {val:<3} (Invested: +{val - 25})"
+            )
+
+        save_lines.append("\n--- Active Abilities (10 Slots) ---")
+        for idx, (ab_name, rank) in enumerate(meta.abilities, 1):
+            save_lines.append(f"  Slot #{idx:02d}: {ab_name} (Rank {rank})")
+
+        save_lines.append("\n--- Equipped Paper Doll (Slots 0..7) ---")
+        for slot_idx, slot_name, item_id in meta.equipped_items:
+            save_lines.append(
+                f"  Slot {slot_idx} [{slot_name:<26}]: ItemID = 0x{item_id:04X} ({item_id})"
+            )
+
+        self.txt_save_preview.delete("1.0", tk.END)
+        self.txt_save_preview.insert(tk.END, "\n".join(save_lines))
+
+    def _load_savegame_file(self):
+        default_dir = os.path.expanduser("~/Documents/SpellForce/save/char")
+        if not os.path.exists(default_dir):
+            default_dir = os.path.expanduser("~/Documents/SpellForce/SAVE")
+
+        filepath = filedialog.askopenfilename(
+            initialdir=default_dir if os.path.exists(default_dir) else None,
+            title="Select SpellForce 1 Character Save (.SAV)",
+            filetypes=[("SpellForce Saves", "*.sav"), ("All Files", "*.*")],
+        )
+        if not filepath:
+            return
+
+        try:
+            build, meta = SavegameHandler.read_savegame(filepath)
+            self.loaded_save_build = build
+            self.loaded_save_metadata = meta
+            self.lbl_save_status.config(
+                text=f"Loaded: {os.path.basename(filepath)}",
+                fg=THEME["success"],
+            )
+            self._render_savegame_tab()
+        except Exception as e:
+            messagebox.showerror(
+                "Savegame Load Error", f"Failed to parse .SAV file:\n{e}"
+            )
+
+    def _inject_into_savegame(self):
+        if not self.loaded_save_metadata:
+            messagebox.showwarning(
+                "No Savegame Loaded",
+                "Please load a .SAV file before injecting.",
+            )
+            return
+
+        # Validate build validity
+        report = RulesEngine.validate_build(self.current_build)
+        if not report.is_valid:
+            if not messagebox.askyesno(
+                "Build Warnings Detected",
+                f"The target build has {len(report.issues)} rule violation(s).\n"
+                "Injecting an invalid build may cause SpellForce to report 'Invalid player data'.\n\n"
+                "Do you still wish to proceed?",
+            ):
+                return
+
+        try:
+            out_file = SavegameHandler.inject_build(
+                source_sav_path=self.loaded_save_metadata.filepath,
+                build=self.current_build,
+                target_name=self.current_build.name,
+                unequip_gear=self.unequip_var.get(),
+            )
+            # Reload updated save
+            b, m = SavegameHandler.read_savegame(out_file)
+            self.loaded_save_build = b
+            self.loaded_save_metadata = m
+            self._render_savegame_tab()
+            messagebox.showinfo(
+                "Injection Successful",
+                f"Build '{self.current_build.name}' successfully injected into:\n{out_file}\n\n"
+                f"• Backup created at: {out_file}.bak\n"
+                f"• Gear unequipped: {'Yes' if self.unequip_var.get() else 'No'}",
+            )
+        except Exception as e:
+            messagebox.showerror(
+                "Injection Error", f"Failed to inject build:\n{e}"
+            )
+
+    def _save_as_new_savegame(self):
+        if not self.loaded_save_metadata:
+            messagebox.showwarning(
+                "No Savegame Loaded", "Please load a .SAV template file first."
+            )
+            return
+
+        profile_name = self.current_build.name.strip() or "Avatar"
+        default_filename = f"{profile_name}~AUTOSAVE.sav"
+        default_dir = os.path.dirname(self.loaded_save_metadata.filepath)
+
+        target_path = filedialog.asksaveasfilename(
+            initialdir=default_dir,
+            initialfile=default_filename,
+            title="Save Transformed Avatar As",
+            filetypes=[("SpellForce Saves", "*.sav")],
+        )
+        if not target_path:
+            return
+
+        try:
+            out_file = SavegameHandler.inject_build(
+                source_sav_path=self.loaded_save_metadata.filepath,
+                build=self.current_build,
+                target_name=profile_name,
+                unequip_gear=self.unequip_var.get(),
+                output_sav_path=target_path,
+            )
+            b, m = SavegameHandler.read_savegame(out_file)
+            self.loaded_save_build = b
+            self.loaded_save_metadata = m
+            self.lbl_save_status.config(
+                text=f"Saved: {os.path.basename(out_file)}", fg=THEME["success"]
+            )
+            self._render_savegame_tab()
+            messagebox.showinfo(
+                "Save Complete", f"Created new transformed save:\n{out_file}"
+            )
+        except Exception as e:
+            messagebox.showerror(
+                "Save As Error", f"Failed to create new savegame:\n{e}"
+            )
+
+    def _import_save_to_simulator(self):
+        if not self.loaded_save_build:
+            messagebox.showwarning(
+                "No Savegame Loaded", "Please load a .SAV file first."
+            )
+            return
+
+        if messagebox.askyesno(
+            "Import Savegame Build",
+            f"Overwrite simulator state with build from '{self.loaded_save_metadata.profile_name}'?",
+        ):
+            self.current_build = self.loaded_save_build
+            self.avatar_name_var.set(self.current_build.name)
+            self.level_var.set(self.current_build.level)
+            self._update_all_views()
+            self._render_savegame_tab()
+            messagebox.showinfo(
+                "Import Successful",
+                f"Simulator updated to {self.current_build.name} (Lv {self.current_build.level}).",
+            )
 
     def _on_close(self):
         if self.canvas_widget:
