@@ -93,12 +93,17 @@ STRING_ENCODING: Final[str] = "utf-16le"
 #   +188  8s       unk_188       UNKNOWN, zero in all saves
 #   +196  u32      unk_196       UNKNOWN, 1 in all saves
 #   +200  u32      experience    CONFIRMED (0 / 170 / 6561 / 3072913)
-#   +204  21s      unk_204       UNKNOWN. +212 is u32 1 in all Wild Fox saves;
-#                                +220 u32 is 0/40824/10411/3153 and does NOT
-#                                change when money changes (not money)
+#   +204  u16      skill_free    CONFIRMED: unspent skill (ability) points.
+#   +206  u16      stat_free     CONFIRMED: unspent attribute points. Death
+#                                Knight L43 = 30/10, L50 = 44/45 (in-game);
+#                                spent + free = level budget in both, 0/0 in
+#                                every fully spent save
+#   +208  17s      unk_208       UNKNOWN. +212 is u32 1 in all Wild Fox saves;
+#                                +220 u32 is 0/40824/10411/3153/23974/75573
+#                                and does NOT change with money (not money)
 #   +225  u16      list_version  UNKNOWN meaning, 2 in all saves
 #   +227  u32      record_count  CONFIRMED: records end exactly at EOF
-AVATAR_BLOCK: Final = struct.Struct("<I15sB80s16s7H4H3H30sH3I8sII21sHI")
+AVATAR_BLOCK: Final = struct.Struct("<I15sB80s16s7H4H3H30sH3I8sIIHH17sHI")
 AVATAR_BLOCK_SIZE: Final[int] = AVATAR_BLOCK.size  # 231
 
 OFF_TIMESTAMP: Final[int] = 0
@@ -108,6 +113,8 @@ OFF_ATTRIBUTES: Final[int] = 116
 OFF_ABILITIES: Final[int] = 144
 OFF_COPPER: Final[int] = 176
 OFF_EXPERIENCE: Final[int] = 200
+OFF_SKILL_FREE: Final[int] = 204
+OFF_STAT_FREE: Final[int] = 206
 OFF_RECORD_COUNT: Final[int] = 227
 OFF_RECORDS: Final[int] = AVATAR_BLOCK_SIZE
 
@@ -194,7 +201,9 @@ COMBAT_ABILITY_SCHOOLS: Final[dict[int, str]] = {
     3210: "Heavy Combat Arts",  # Endurance
     # SotP HCA abilities Shift Life (rank 14) and Riposte (rank 17), user
     # in-game report; LIKELY 7314/7315 (only adjacent unexplained ids in the
-    # Death Knight spellbook, both on its castbar). Which is which: UNKNOWN.
+    # Death Knight spellbook, both on its castbar; present at HCA 18 and 20).
+    # Which is which: UNKNOWN. Spellbook slots of the same ability differ
+    # between saves (game reorders), so the slot carries no meaning.
     7314: "Heavy Combat Arts",
     7315: "Heavy Combat Arts",
     3211: "Light Combat Arts",  # Berserk

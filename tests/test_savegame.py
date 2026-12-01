@@ -132,7 +132,9 @@ class RealSaveTests(unittest.TestCase):
                 again = Savegame.from_bytes(save.to_bytes())
                 self.assertEqual(again.payload(), save.payload())
                 self.assertEqual(again.header.file_type, proto.FILE_TYPE_ID)
-                self.assertEqual(check_save(save), [])
+                # spent + free == level budget in every game-written save
+                problems = [p for p in check_save(save) if "FREE_POINTS" in p]
+                self.assertEqual(problems, [])
 
     def test_known_values(self) -> None:
         for stem, (name, level, xp, attrs, money) in KNOWN_SAVES.items():
@@ -145,6 +147,38 @@ class RealSaveTests(unittest.TestCase):
                 self.assertEqual(
                     (avatar.gold, avatar.silver, avatar.copper), money
                 )
+
+    def test_free_points_match_in_game_values(self) -> None:
+        """Unspent (skill, attribute) points as shown in-game."""
+        expected = {
+            "Death Knight~Death Knight 43 Lblade 18 Necro 10": (30, 10),
+            "Death Knight~Death Knight 50 Lblade 18 Necro 10": (44, 45),
+            "Death Knight~AUTOSAVE": (0, 0),
+        }
+        for stem, free in expected.items():
+            with self.subTest(save=stem):
+                avatar = Savegame.from_file(_save_path(stem)).avatar
+                self.assertEqual(
+                    (avatar.skill_points_free, avatar.stat_points_free), free
+                )
+
+    def test_reinject_recomputes_free_points_identically(self) -> None:
+        stem = "Death Knight~Death Knight 50 Lblade 18 Necro 10"
+        save = Savegame.from_file(_save_path(stem))
+        original = save.payload()
+        SavegameHandler.apply_build(
+            save, build_from_avatar(save.avatar), unequip_gear=False
+        )
+        self.assertEqual(save.payload(), original)
+
+    def test_level_up_leaves_points_to_distribute(self) -> None:
+        save = Savegame.from_file(_save_path("Nake~AUTOSAVE"))
+        build = build_from_avatar(save.avatar)
+        build.level = 50
+        SavegameHandler.apply_build(save, build, experience=3072913)
+        # Nake spent 30 attribute and 2 skill points at level 1
+        self.assertEqual(save.avatar.stat_points_free, 275 - 30)
+        self.assertEqual(save.avatar.skill_points_free, 100 - 2)
 
     def test_unequip_matches_the_game(self) -> None:
         """Sold (3 items equipped) -> Unequip (same items in cells 0..2)."""

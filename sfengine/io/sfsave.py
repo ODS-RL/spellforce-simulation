@@ -7,8 +7,8 @@ Usage::
     python -m sfengine.io.sfsave check [SAVE ...]
     python -m sfengine.io.sfsave roundtrip [SAVE ...]
     python -m sfengine.io.sfsave inject TEMPLATE -o OUT [--build BUILD.json]
-        [--name NAME] [--money GOLD SILVER COPPER] [--xp XP] [--keep-gear]
-        [--force] [--overwrite]
+        [--name NAME] [--level N] [--money GOLD SILVER COPPER] [--xp XP]
+        [--keep-gear] [--force] [--overwrite]
 
 Relative SAVE names are also looked up in the directory named by the
 ``PATH_SFSAVES`` environment variable; with no SAVE arguments, ``dump``,
@@ -119,7 +119,9 @@ def avatar_fields(save: Savegame) -> list[tuple[int, str, Any]]:
         (188, "unk_188", a.unk_188.hex(" ")),
         (196, "unk_196", a.unk_196),
         (proto.OFF_EXPERIENCE, "experience", a.experience),
-        (204, "unk_204", a.unk_204.hex(" ")),
+        (proto.OFF_SKILL_FREE, "skill_points_free", a.skill_points_free),
+        (proto.OFF_STAT_FREE, "stat_points_free", a.stat_points_free),
+        (208, "unk_208", a.unk_208.hex(" ")),
         (225, "list_version", a.list_version),
         (proto.OFF_RECORD_COUNT, "record_count", len(save.records)),
     ]
@@ -319,6 +321,21 @@ def check_save(save: Savegame) -> list[str]:
     build = build_from_avatar(save.avatar)
     report = RulesEngine.validate_build(build)
     problems += [f"{i.category}: {i.message}" for i in report.issues]
+    # Spent + stored free points must equal the level budget (true for
+    # every save the game wrote).
+    a = save.avatar
+    stat_total = report.stat_points_spent + a.stat_points_free
+    skill_total = report.skill_points_spent + a.skill_points_free
+    if stat_total != report.stat_points_budget:
+        problems.append(
+            f"FREE_POINTS: attributes spent {report.stat_points_spent} + "
+            f"free {a.stat_points_free} != budget {report.stat_points_budget}"
+        )
+    if skill_total != report.skill_points_budget:
+        problems.append(
+            f"FREE_POINTS: skills spent {report.skill_points_spent} + "
+            f"free {a.skill_points_free} != budget {report.skill_points_budget}"
+        )
     for school, sub, rank in save.avatar.trained_abilities:
         if ability_name(school, sub) is None:
             problems.append(f"UNKNOWN_ABILITY: ({school}, {sub}) rank {rank}")
@@ -380,6 +397,8 @@ def cmd_inject(args: argparse.Namespace) -> int:
         build = CharacterBuild.from_dict(data)
     else:
         build = build_from_avatar(save.avatar)
+    if args.level is not None:
+        build.level = args.level
 
     report = RulesEngine.validate_build(build)
     if not report.is_valid:
@@ -453,6 +472,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--name", help="in-game name (default: build name)")
     p.add_argument(
         "--money", nargs=3, type=int, metavar=("GOLD", "SILVER", "COPPER")
+    )
+    p.add_argument(
+        "--level", type=int, help="character level (default: build level)"
     )
     p.add_argument(
         "--xp", type=int, help="experience; required if level changes"

@@ -27,6 +27,7 @@ from ..core.constants import (
     SCHOOL_TREE,
 )
 from ..core.models import CharacterBuild
+from ..core.rules import RulesEngine
 from . import sfproto1 as proto
 
 
@@ -134,7 +135,9 @@ class Avatar:
     unk_188: bytes
     unk_196: int
     experience: int
-    unk_204: bytes
+    skill_points_free: int
+    stat_points_free: int
+    unk_208: bytes
     list_version: int
 
     @classmethod
@@ -163,10 +166,12 @@ class Avatar:
             unk_188=f[24],
             unk_196=f[25],
             experience=f[26],
-            unk_204=f[27],
-            list_version=f[28],
+            skill_points_free=f[27],
+            stat_points_free=f[28],
+            unk_208=f[29],
+            list_version=f[30],
         )
-        return avatar, f[29]
+        return avatar, f[31]
 
     def pack(self, record_count: int) -> bytes:
         if len(self.abilities) != proto.ABILITY_SLOTS:
@@ -193,7 +198,9 @@ class Avatar:
             self.unk_188,
             self.unk_196,
             self.experience,
-            self.unk_204,
+            self.skill_points_free,
+            self.stat_points_free,
+            self.unk_208,
             self.list_version,
             record_count,
         )
@@ -564,6 +571,9 @@ class SavegameHandler:
         ``money`` is (gold, silver, copper). ``experience`` is required when
         the level changes: the XP table is not decoded yet, and a level the
         XP does not reach is the prime suspect for "Player data is invalid".
+        Unspent attribute/skill points are set to the level budget minus the
+        build's spending (as the game stores them), so an under-spent build
+        leaves points to distribute in-game.
         Returns the orphaned combat-ability records that were removed.
         """
         avatar = save.avatar
@@ -582,6 +592,18 @@ class SavegameHandler:
             for attr in proto.ATTRIBUTE_ORDER
         ]
         avatar.abilities = encode_abilities(build, avatar.abilities)
+        # Free points = level budget - spent; over-budget builds get 0 here
+        # (RulesEngine.validate_build reports them before injection).
+        stats_spent = sum(build.invested_attributes.values())
+        skills_spent = sum(build.schools.values()) + sum(
+            build.specializations.values()
+        )
+        avatar.stat_points_free = max(
+            0, RulesEngine.get_stat_points_budget(level) - stats_spent
+        )
+        avatar.skill_points_free = max(
+            0, RulesEngine.get_skill_points_budget(level) - skills_spent
+        )
         if experience is not None:
             avatar.experience = experience
         if money is not None:
