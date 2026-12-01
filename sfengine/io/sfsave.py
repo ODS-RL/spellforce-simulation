@@ -8,7 +8,7 @@ Usage::
     python -m sfengine.io.sfsave roundtrip [SAVE ...]
     python -m sfengine.io.sfsave inject TEMPLATE -o OUT [--build BUILD.json]
         [--name NAME] [--level N] [--money GOLD SILVER COPPER] [--xp XP]
-        [--keep-gear] [--force] [--overwrite]
+        [--keep-gear] [--no-grant] [--force] [--overwrite]
 
 Relative SAVE names are also looked up in the directory named by the
 ``PATH_SFSAVES`` environment variable; with no SAVE arguments, ``dump``,
@@ -35,6 +35,7 @@ from .savegame import (
     SavegameHandler,
     ability_name,
     build_from_avatar,
+    missing_combat_abilities,
     orphaned_combat_abilities,
 )
 
@@ -227,10 +228,8 @@ def render_dump(save: Savegame, path: Path, raw: bytes, with_hex: bool) -> str:
         extra = ""
         if r.container == proto.CONTAINER_EQUIPMENT:
             extra = f"  {proto.EQUIPMENT_SLOT_NAMES.get(r.slot, '?')}"
-        if r.item_id in proto.COMBAT_ABILITY_SCHOOLS:
-            extra = (
-                f"  combat ability ({proto.COMBAT_ABILITY_SCHOOLS[r.item_id]})"
-            )
+        if r.item_id in proto.COMBAT_ABILITIES:
+            extra = f"  combat ability {proto.COMBAT_ABILITIES[r.item_id].name}"
         out.append(
             f"    slot {r.slot:>3}  id {r.item_id:>5} (0x{r.item_id:04X})  "
             f"qty {r.quantity}  tags {r.tag:02X}/{r.pad:02X}/{r.tag2:02X}{extra}"
@@ -340,11 +339,17 @@ def check_save(save: Savegame) -> list[str]:
         if ability_name(school, sub) is None:
             problems.append(f"UNKNOWN_ABILITY: ({school}, {sub}) rank {rank}")
     for r in orphaned_combat_abilities(save, build):
-        school = proto.COMBAT_ABILITY_SCHOOLS[r.item_id]
+        ability = proto.COMBAT_ABILITIES[r.item_id]
         where = proto.CONTAINER_NAMES[r.container]
+        needs = " or ".join(f"{s} {rank}" for s, rank in ability.grants)
         problems.append(
-            f"ORPHAN_ABILITY: {where} slot {r.slot} holds {r.item_id} "
-            f"but {school} is not trained"
+            f"ORPHAN_ABILITY: {where} slot {r.slot} holds {ability.name} "
+            f"({r.item_id}), which needs {needs}"
+        )
+    for item_id in missing_combat_abilities(save, build):
+        problems.append(
+            f"MISSING_ABILITY: spellbook lacks "
+            f"{proto.COMBAT_ABILITIES[item_id].name} ({item_id})"
         )
     return problems
 
@@ -410,13 +415,14 @@ def cmd_inject(args: argparse.Namespace) -> int:
             )
 
     money = tuple(args.money) if args.money else None
-    orphans = SavegameHandler.apply_build(
+    changes = SavegameHandler.apply_build(
         save,
         build,
         target_name=args.name,
         unequip_gear=not args.keep_gear,
         money=money,
         experience=args.xp,
+        grant_abilities=not args.no_grant,
     )
     save.set_file_identity(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -427,10 +433,15 @@ def cmd_inject(args: argparse.Namespace) -> int:
         f"[+] {out}: {a.name} L{a.level}, XP {a.experience:,}, "
         f"{a.gold}g {a.silver}s {a.copper}c"
     )
-    for r in orphans:
+    for r in changes.removed:
         print(
-            f"    removed orphaned combat ability {r.item_id} "
-            f"from {proto.CONTAINER_NAMES[r.container]}"
+            f"    removed {proto.COMBAT_ABILITIES[r.item_id].name} "
+            f"({r.item_id}) from {proto.CONTAINER_NAMES[r.container]}"
+        )
+    for r in changes.added:
+        print(
+            f"    added {proto.COMBAT_ABILITIES[r.item_id].name} "
+            f"({r.item_id}) to spellbook slot {r.slot}"
         )
     return 0
 
@@ -480,6 +491,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--xp", type=int, help="experience; required if level changes"
     )
     p.add_argument("--keep-gear", action="store_true", help="do not unequip")
+    p.add_argument(
+        "--no-grant",
+        action="store_true",
+        help="do not add combat abilities the build's ranks grant",
+    )
     p.add_argument("--force", action="store_true", help="inject invalid builds")
     p.add_argument("--overwrite", action="store_true", help="replace OUTPUT")
     p.set_defaults(func=cmd_inject)

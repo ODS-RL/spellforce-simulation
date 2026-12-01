@@ -29,7 +29,7 @@ end of the payload in every sample (CONFIRMED, 7 saves).
 
 import struct
 
-from typing import Final
+from typing import Final, NamedTuple
 
 # ---------------------------------------------------------------------------
 # Container header (file offsets 0x00..0x23)
@@ -190,26 +190,38 @@ EQUIPMENT_SLOT_NAMES: Final[dict[int, str]] = {
     3: "Left hand",
 }
 
-# Combat abilities granted by combat-art schools; they sit in the spellbook
-# and castbar like spells. LIKELY: Death Knight (Heavy Combat) has
-# 3207..3210, Wild Fox (Light + Range Combat) has 3211, 3212, 3215, 3216.
-# Unobserved ids (3213, 3214) come from older notes - UNVERIFIED.
-COMBAT_ABILITY_SCHOOLS: Final[dict[int, str]] = {
-    3207: "Heavy Combat Arts",  # War Cry
-    3208: "Heavy Combat Arts",  # Benefactions
-    3209: "Heavy Combat Arts",  # Patronize
-    3210: "Heavy Combat Arts",  # Endurance
-    # SotP HCA abilities Shift Life (rank 14) and Riposte (rank 17), user
-    # in-game report; LIKELY 7314/7315 (only adjacent unexplained ids in the
-    # Death Knight spellbook, both on its castbar; present at HCA 18 and 20).
-    # Which is which: UNKNOWN. Spellbook slots of the same ability differ
-    # between saves (game reorders), so the slot carries no meaning.
-    7314: "Heavy Combat Arts",
-    7315: "Heavy Combat Arts",
-    3211: "Light Combat Arts",  # Berserk
-    3212: "Light Combat Arts",  # Blessing
-    3213: "Light Combat Arts",  # Shelter (UNVERIFIED)
-    3214: "Light Combat Arts",  # Durability (UNVERIFIED)
-    3215: "Range Combat Arts",  # Trueshot
-    3216: "Range Combat Arts",  # Salvo
+
+# Combat abilities granted by combat-art schools. They live in the spellbook
+# (and, if the player drags them there, the castbar) like spells.
+# CONFIRMED by the Nake L50 "melee-ranged" series: one rank-up per save, each
+# adding exactly one id; names and ranks from the in-game messages.
+# The game adds a new ability to the spellbook only (never the castbar), in
+# the first free spellbook slot, and does NOT check the spellbook against
+# skills on load (an injected character without HCA kept and could use its
+# HCA abilities). Shift Life (7315) is one ability granted by LCA 14 OR
+# HCA 14. Range Combat grants nothing at ranks 2, 14, 17 (6 -> 20 added none).
+class CombatAbility(NamedTuple):
+    name: str
+    grants: tuple[tuple[str, int], ...]  # (school, minimum rank)
+
+
+_LCA: Final[str] = "Light Combat Arts"
+_HCA: Final[str] = "Heavy Combat Arts"
+_RCA: Final[str] = "Range Combat Arts"
+
+COMBAT_ABILITIES: Final[dict[int, CombatAbility]] = {
+    3207: CombatAbility("War Cry", ((_HCA, 1),)),
+    3208: CombatAbility("Benefactions", ((_HCA, 2),)),
+    3209: CombatAbility("Patronize", ((_HCA, 4),)),
+    3210: CombatAbility("Endurance", ((_HCA, 6),)),
+    7314: CombatAbility("Riposte", ((_HCA, 17),)),
+    3211: CombatAbility("Berserk", ((_LCA, 1),)),
+    3212: CombatAbility("Blessing", ((_LCA, 2),)),
+    3213: CombatAbility("Shelter", ((_LCA, 4),)),
+    3214: CombatAbility("Durability", ((_LCA, 6),)),
+    7316: CombatAbility("Critical Hits", ((_LCA, 17),)),
+    7315: CombatAbility("Shift Life", ((_LCA, 14), (_HCA, 14))),
+    3215: CombatAbility("Trueshot", ((_RCA, 1),)),
+    3216: CombatAbility("Steelskin", ((_RCA, 4),)),
+    3217: CombatAbility("Salvo", ((_RCA, 6),)),
 }

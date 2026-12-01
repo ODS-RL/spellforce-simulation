@@ -388,6 +388,32 @@ class Savegame:
         self.records = backpack + others
         return len(equipped)
 
+    def add_to_spellbook(self, item_id: int) -> ItemRecord:
+        """Adds an item to the first free spellbook slot, like the game.
+
+        The spellbook group follows the backpack group (or leads the list);
+        tag bytes are copied from the save's existing records. Matches the
+        game's own LCA/HCA rank-up saves (Nake "melee-ranged" series).
+        """
+        book = self.records_in(proto.CONTAINER_SPELLBOOK)
+        used = {r.slot for r in book}
+        slot = next(s for s in range(0x10000) if s not in used)
+        tag, tag2 = (
+            (self.records[0].tag, self.records[0].tag2)
+            if self.records
+            else (0, 0)
+        )
+        record = ItemRecord(
+            proto.CONTAINER_SPELLBOOK, tag, slot, item_id, 1, 0, tag2
+        )
+        if book:
+            last = book[-1]
+            index = next(i for i, r in enumerate(self.records) if r is last) + 1
+        else:
+            index = len(self.records_in(proto.CONTAINER_BACKPACK))
+        self.records.insert(index, record)
+        return record
+
     def remove_items(
         self, containers: set[int], item_ids: set[int]
     ) -> list[ItemRecord]:
@@ -483,18 +509,53 @@ def encode_abilities(
     return slots + [proto.EMPTY_ABILITY] * (proto.ABILITY_SLOTS - len(slots))
 
 
+def granted_combat_abilities(build: CharacterBuild) -> list[int]:
+    """Combat ability ids the build's school ranks grant.
+
+    Ordered like the game grants them while training: by the lowest rank
+    that unlocks each ability, then by id.
+    """
+    granted: list[tuple[int, int]] = []
+    for item_id, ability in proto.COMBAT_ABILITIES.items():
+        unlocked = [
+            rank
+            for school, rank in ability.grants
+            if build.schools.get(school, 0) >= rank
+        ]
+        if unlocked:
+            granted.append((min(unlocked), item_id))
+    return [item_id for _, item_id in sorted(granted)]
+
+
 def orphaned_combat_abilities(
     save: Savegame, build: CharacterBuild
 ) -> list[ItemRecord]:
-    """Spellbook/castbar combat abilities whose school the build lacks."""
+    """Spellbook/castbar combat abilities the build's ranks do not grant."""
+    granted = set(granted_combat_abilities(build))
     containers = (proto.CONTAINER_SPELLBOOK, proto.CONTAINER_CASTBAR)
     return [
         r
         for r in save.records
         if r.container in containers
-        and r.item_id in proto.COMBAT_ABILITY_SCHOOLS
-        and build.schools.get(proto.COMBAT_ABILITY_SCHOOLS[r.item_id], 0) <= 0
+        and r.item_id in proto.COMBAT_ABILITIES
+        and r.item_id not in granted
     ]
+
+
+def missing_combat_abilities(
+    save: Savegame, build: CharacterBuild
+) -> list[int]:
+    """Granted combat abilities absent from the spellbook, in grant order."""
+    present = {r.item_id for r in save.records_in(proto.CONTAINER_SPELLBOOK)}
+    return [i for i in granted_combat_abilities(build) if i not in present]
+
+
+@dataclass
+class AbilityChanges:
+    """Combat-ability records changed by ``SavegameHandler.apply_build``."""
+
+    removed: list[ItemRecord] = field(default_factory=list)
+    added: list[ItemRecord] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -565,7 +626,8 @@ class SavegameHandler:
         unequip_gear: bool = True,
         money: tuple[int, int, int] | None = None,
         experience: int | None = None,
-    ) -> list[ItemRecord]:
+        grant_abilities: bool = True,
+    ) -> AbilityChanges:
         """Writes a build into a parsed save in memory.
 
         ``money`` is (gold, silver, copper). ``experience`` is required when
@@ -574,7 +636,11 @@ class SavegameHandler:
         Unspent attribute/skill points are set to the level budget minus the
         build's spending (as the game stores them), so an under-spent build
         leaves points to distribute in-game.
-        Returns the orphaned combat-ability records that were removed.
+        Combat abilities follow the combat-art ranks: abilities the ranks no
+        longer grant are removed from spellbook and castbar; with
+        ``grant_abilities`` the missing ones are added to the spellbook, as
+        the game does on rank-up (the castbar is left to the player).
+        Returns the removed and added combat-ability records.
         """
         avatar = save.avatar
         level = max(1, min(50, build.level))
@@ -609,14 +675,20 @@ class SavegameHandler:
         if money is not None:
             avatar.gold, avatar.silver, avatar.copper = money
 
+        changes = AbilityChanges()
         orphans = orphaned_combat_abilities(save, build)
-        save.remove_items(
+        changes.removed = save.remove_items(
             {proto.CONTAINER_SPELLBOOK, proto.CONTAINER_CASTBAR},
             {r.item_id for r in orphans},
         )
+        if grant_abilities:
+            changes.added = [
+                save.add_to_spellbook(item_id)
+                for item_id in missing_combat_abilities(save, build)
+            ]
         if unequip_gear:
             save.unequip_all()
-        return orphans
+        return changes
 
     @classmethod
     def inject_build(

@@ -17,6 +17,7 @@ from pathlib import Path
 from sfengine.core.models import CharacterBuild
 from sfengine.io import sfproto1 as proto
 from sfengine.io.savegame import (
+    ItemRecord,
     Avatar,
     Savegame,
     SavegameHandler,
@@ -222,9 +223,10 @@ class RealSaveTests(unittest.TestCase):
             {"White Magic": 18, "Black Magic": 20, "Mind Magic": 12}
         )
         build.specializations.update({"Life": 18, "Death": 20, "Defensive": 12})
-        removed = SavegameHandler.apply_build(save, build)
+        changes = SavegameHandler.apply_build(save, build)
+        self.assertEqual(changes.added, [])
         self.assertEqual(
-            sorted(r.item_id for r in removed),
+            sorted(r.item_id for r in changes.removed),
             [3207, 3207, 3208, 3208, 3209, 3209, 3210, 7314, 7314, 7315, 7315],
         )
         self.assertEqual(save.records_in(proto.CONTAINER_EQUIPMENT), [])
@@ -249,6 +251,99 @@ class RealSaveTests(unittest.TestCase):
         reparsed = Savegame.from_bytes(save.to_bytes())
         self.assertEqual(reparsed.anchor, save.anchor)
         self.assertEqual(reparsed.avatar.name, "Nake")
+
+
+def _strip_tags(records: list[ItemRecord]) -> list[tuple[int, int, int, int]]:
+    """Record content without the per-save tag bytes (rewritten each save)."""
+    return [(r.container, r.slot, r.item_id, r.quantity) for r in records]
+
+
+@unittest.skipIf(SAVES_DIR is None, "PATH_SFSAVES is not set")
+class CombatAbilitySeriesTests(unittest.TestCase):
+    """Nake L50 rank-up series (``melee-ranged``), one ability per save.
+
+    Injecting the next save's build into the previous save must reproduce
+    what the game wrote: the same avatar and the same item records.
+    """
+
+    # Consecutive saves where the game only appended the new ability.
+    EXACT_PAIRS: tuple[tuple[str, str], ...] = (
+        ("Berserk", "Berserk-Blessing"),
+        ("Berserk-Blessing", "Berserk-Blessing-Shelter"),
+        ("Berserk-Blessing-Shelter", "Berserk-Durability"),
+        ("Berserk-Durability", "Shift-Life"),
+        ("Shift-Life", "Critical-Hits"),
+        ("Critical-Hits", "Berserk-Trueshot"),
+        ("Berserk-Trueshot", "Berserk-Trueshot-Steelskin"),
+        ("Berserk-Trueshot-Steelskin", "Berserk-Trueshot-Salvo"),
+        ("Berserk-War-Cry-Patronize", "Berserk-War-Cry-Endurance"),
+        ("War-Cry-Shift-Life", "War-Cry-Riposte"),
+    )
+    # Pairs where the game also wrote empty placeholder records and chose
+    # other slots; only the set of abilities is compared.
+    SET_PAIRS: tuple[tuple[str, str], ...] = (
+        ("Berserk-Trueshot-Salvo", "Berserk-Trueshot-War-Cry"),
+        ("Berserk-Trueshot-War-Cry", "Berserk-War-Cry-Benefactions"),
+        ("Berserk-War-Cry-Benefactions", "Berserk-War-Cry-Patronize"),
+    )
+
+    def _load(self, step: str) -> Savegame:
+        path = SAVES_DIR / "melee-ranged" / f"Nake~{step}.sav"
+        if not path.exists():
+            raise unittest.SkipTest(f"melee-ranged/{path.name} missing")
+        return Savegame.from_file(path)
+
+    def _rank_up(self, before: str, after: str) -> tuple[Savegame, Savegame]:
+        save, target = self._load(before), self._load(after)
+        SavegameHandler.apply_build(
+            save, build_from_avatar(target.avatar), unequip_gear=False
+        )
+        save.avatar.timestamp = target.avatar.timestamp
+        self.assertEqual(save.avatar, target.avatar)
+        return save, target
+
+    def test_rank_ups_match_the_game(self) -> None:
+        for before, after in self.EXACT_PAIRS:
+            with self.subTest(before=before, after=after):
+                save, target = self._rank_up(before, after)
+                self.assertEqual(
+                    _strip_tags(save.records), _strip_tags(target.records)
+                )
+
+    def test_rank_ups_grant_the_same_abilities(self) -> None:
+        for before, after in self.SET_PAIRS:
+            with self.subTest(before=before, after=after):
+                save, target = self._rank_up(before, after)
+                ids = {
+                    r.item_id
+                    for r in save.records_in(proto.CONTAINER_SPELLBOOK)
+                    if r.item_id
+                }
+                game_ids = {
+                    r.item_id
+                    for r in target.records_in(proto.CONTAINER_SPELLBOOK)
+                    if r.item_id
+                }
+                self.assertEqual(ids, game_ids)
+
+    def test_series_saves_are_consistent(self) -> None:
+        for path in sorted((SAVES_DIR / "melee-ranged").glob("*.sav")):
+            with self.subTest(save=path.name):
+                self.assertEqual(check_save(Savegame.from_file(path)), [])
+
+    def test_shift_life_survives_while_either_school_grants_it(self) -> None:
+        save = self._load("Critical-Hits")  # LCA 17: ... Shift Life, Crit
+        build = build_from_avatar(save.avatar)
+        build.schools["Light Combat Arts"] = 15
+        build.schools["Heavy Combat Arts"] = 14
+        changes = SavegameHandler.apply_build(
+            save, build, unequip_gear=False, experience=None
+        )
+        self.assertEqual([r.item_id for r in changes.removed], [7316])
+        book = {r.item_id for r in save.records_in(proto.CONTAINER_SPELLBOOK)}
+        self.assertIn(7315, book)  # Shift Life stays (LCA 15, HCA 14)
+        self.assertLessEqual({3207, 3208, 3209, 3210}, book)  # HCA granted
+        self.assertNotIn(7314, book)  # Riposte needs HCA 17
 
 
 if __name__ == "__main__":
