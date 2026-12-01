@@ -191,7 +191,7 @@ class RealSaveTests(unittest.TestCase):
         removed = SavegameHandler.apply_build(save, build)
         self.assertEqual(
             sorted(r.item_id for r in removed),
-            [3207, 3207, 3208, 3208, 3209, 3209, 3210],
+            [3207, 3207, 3208, 3208, 3209, 3209, 3210, 7314, 7314, 7315, 7315],
         )
         self.assertEqual(save.records_in(proto.CONTAINER_EQUIPMENT), [])
         reparsed = Savegame.from_bytes(save.to_bytes())

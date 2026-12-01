@@ -192,6 +192,11 @@ COMBAT_ABILITY_SCHOOLS: Final[dict[int, str]] = {
     3208: "Heavy Combat Arts",  # Benefactions
     3209: "Heavy Combat Arts",  # Patronize
     3210: "Heavy Combat Arts",  # Endurance
+    # SotP HCA abilities Shift Life (rank 14) and Riposte (rank 17), user
+    # in-game report; LIKELY 7314/7315 (only adjacent unexplained ids in the
+    # Death Knight spellbook, both on its castbar). Which is which: UNKNOWN.
+    7314: "Heavy Combat Arts",
+    7315: "Heavy Combat Arts",
     3211: "Light Combat Arts",  # Berserk
     3212: "Light Combat Arts",  # Blessing
     3213: "Light Combat Arts",  # Shelter (UNVERIFIED)
