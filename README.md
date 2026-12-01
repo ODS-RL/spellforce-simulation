@@ -213,6 +213,10 @@ spellforce-simulation/
 │   ├── gui/
 │   │   ├── app.py             # Desktop Tkinter GUI with context inspection
 │   │   └── theme.py           # Dark UI styling, color palettes, and typography
+│   ├── io/
+│   │   ├── sfproto1.py        # SF1 savegame format spec (offsets, ids, confidence)
+│   │   ├── savegame.py        # Round-trip parser/editor & build injector
+│   │   └── sfsave.py          # CLI: dump / diff / check / roundtrip / inject
 │   └── __init__.py
 ├── main.py                    # Application entrypoint
 ├── pyproject.toml             # Packaging metadata & dependency definitions
@@ -375,6 +379,31 @@ Builds can be saved and loaded via the **Export JSON** and **Import JSON** butto
 ```
 
 ---
+
+### 8.5 Savegame Tools (SpellForce 1 `.sav`)
+
+`sfengine.io` reads and edits character saves (`save/char/*.sav`). Parsing is
+lossless: unknown regions are preserved, and `parse -> serialize` reproduces
+the decompressed payload byte for byte. The format and the evidence behind
+every field are documented in `sfengine/io/sfproto1.py`.
+
+```bash
+export PATH_SFSAVES=~/Documents/SpellForce/save/char   # optional lookup dir
+
+python -m sfengine.io.sfsave dump "Wild Fox~AUTOSAVE.sav" [--hex] [--json] [--out DIR]
+python -m sfengine.io.sfsave diff "Wild Fox~Sold.sav" "Wild Fox~Unequip.sav"
+python -m sfengine.io.sfsave check                       # all saves in PATH_SFSAVES
+python -m sfengine.io.sfsave inject "Death Knight~AUTOSAVE.sav" \
+    --build shadow-priest.json --money 100 0 0 -o "Shadow Priest~Lv50.sav"
+```
+
+`inject` writes a new file (never the template): attributes, skills, level,
+name and money; equipped gear moves to the backpack (as the game does) unless
+`--keep-gear`; combat abilities of untrained combat schools are removed from
+the spellbook and castbar. The XP table is not decoded yet, so a level change
+needs `--xp` - easiest is a template save already at the target level.
+
+Tests: `PATH_SFSAVES=<saves dir> python -m unittest discover tests`.
 
 ## 9. Architectural Optimizations
 

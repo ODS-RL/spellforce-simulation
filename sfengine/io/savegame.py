@@ -1,42 +1,498 @@
-"""Binary savegame reader, re-packer, and build injector for SpellForce 1."""
+"""Binary savegame reader, editor and build injector for SpellForce 1.
 
+The layout itself (offsets, ids, confidence levels) lives in ``sfproto1``;
+this module turns it into objects:
+
+* ``Savegame`` parses a whole ``.sav`` file. Unknown regions are kept as raw
+  bytes, so ``Savegame.from_bytes(raw).payload()`` reproduces the original
+  decompressed payload byte for byte.
+* ``SavegameHandler`` is the high-level API used by the GUI and the CLI:
+  read a save into a ``CharacterBuild`` and inject a build (attributes,
+  skills, level, money) into a copy of a template save.
+"""
+
+import ntpath
 import os
 import shutil
-import struct
 import zlib
 
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+from datetime import datetime, timezone
+from pathlib import Path
 
 from ..core.constants import (
     BASE_ATTRIBUTE_VALUE,
     SAVEGAME_SCHOOL_IDS,
-    SAVEGAME_STAT_ORDER,
     SAVEGAME_SUBTYPE_IDS,
     SCHOOL_TREE,
 )
 from ..core.models import CharacterBuild
+from . import sfproto1 as proto
 
 
-EQUIPMENT_SLOT_NAMES: Tuple[str, ...] = (
-    "Helmet / Head",
-    "Chest Armor",
-    "Legs / Greaves",
-    "Right Hand (Weapon 1)",
-    "Left Hand (Shield / Weapon 2)",
-    "Left Ring",
-    "Right Ring",
-    "Ranged Weapon",
-)
+class SavegameFormatError(ValueError):
+    """Raised when a file does not match the SpellForce 1 savegame format."""
 
-# Fixed in-engine byte offsets within the 5,239-byte decompressed payload
-OFFSET_LEVEL = 0x00D9
-OFFSET_AVATAR_NAME = 0x00DA
-OFFSET_STATS = 0x013A
-OFFSET_ABILITIES = 0x0156
-OFFSET_EXPERIENCE = 0x018F
-OFFSET_EQUIPMENT = 0x01AE
+
+# ---------------------------------------------------------------------------
+# Low-level structures
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ContainerHeader:
+    """The 36-byte uncompressed header in front of the zlib stream."""
+
+    magic: int
+    format_version: int
+    chunk_count: int
+    game_version: int
+    reserved: int
+    file_type: int
+    chunk_id: int
+    compressed_size: int
+    chunk_type: int
+    decompressed_size: int
+
+    @classmethod
+    def unpack(cls, raw: bytes) -> "ContainerHeader":
+        if len(raw) < proto.CONTAINER_HEADER_SIZE:
+            raise SavegameFormatError(
+                "File is shorter than the 36-byte header."
+            )
+        header = cls(*proto.CONTAINER_HEADER.unpack_from(raw, 0))
+        if header.magic != proto.MAGIC:
+            raise SavegameFormatError(
+                f"Invalid SpellForce 1 savegame signature: 0x{header.magic:08X}"
+            )
+        if header.chunk_count != proto.CHUNK_COUNT:
+            raise SavegameFormatError(
+                f"Unsupported chunk count {header.chunk_count} (expected 1)."
+            )
+        return header
+
+    def pack(self) -> bytes:
+        return proto.CONTAINER_HEADER.pack(
+            self.magic,
+            self.format_version,
+            self.chunk_count,
+            self.game_version,
+            self.reserved,
+            self.file_type,
+            self.chunk_id,
+            self.compressed_size,
+            self.chunk_type,
+            self.decompressed_size,
+        )
+
+
+@dataclass
+class ItemRecord:
+    """One 10-byte entry of the item/spell/rune list after the avatar."""
+
+    container: int
+    tag: int
+    slot: int
+    item_id: int
+    quantity: int
+    pad: int
+    tag2: int
+
+    @classmethod
+    def unpack(cls, payload: bytes, offset: int) -> "ItemRecord":
+        return cls(*proto.ITEM_RECORD.unpack_from(payload, offset))
+
+    def pack(self) -> bytes:
+        return proto.ITEM_RECORD.pack(
+            self.container,
+            self.tag,
+            self.slot,
+            self.item_id,
+            self.quantity,
+            self.pad,
+            self.tag2,
+        )
+
+
+@dataclass
+class Avatar:
+    """The fixed-size avatar block at anchor P (see ``sfproto1``)."""
+
+    timestamp: int
+    unk_004: bytes
+    level: int
+    name_raw: bytes
+    unk_100: bytes
+    attributes: list[int]
+    resistances: list[int]
+    speeds: list[int]
+    abilities: list[tuple[int, int, int]]
+    face_id: int
+    copper: int
+    silver: int
+    gold: int
+    unk_188: bytes
+    unk_196: int
+    experience: int
+    unk_204: bytes
+    list_version: int
+
+    @classmethod
+    def unpack(cls, payload: bytes, offset: int) -> tuple["Avatar", int]:
+        """Returns the avatar and the item record count that follows it."""
+        f = proto.AVATAR_BLOCK.unpack_from(payload, offset)
+        ability_bytes: bytes = f[19]
+        abilities = [
+            proto.ABILITY_SLOT.unpack_from(ability_bytes, i * 3)
+            for i in range(proto.ABILITY_SLOTS)
+        ]
+        avatar = cls(
+            timestamp=f[0],
+            unk_004=f[1],
+            level=f[2],
+            name_raw=f[3],
+            unk_100=f[4],
+            attributes=list(f[5:12]),
+            resistances=list(f[12:16]),
+            speeds=list(f[16:19]),
+            abilities=abilities,
+            face_id=f[20],
+            copper=f[21],
+            silver=f[22],
+            gold=f[23],
+            unk_188=f[24],
+            unk_196=f[25],
+            experience=f[26],
+            unk_204=f[27],
+            list_version=f[28],
+        )
+        return avatar, f[29]
+
+    def pack(self, record_count: int) -> bytes:
+        if len(self.abilities) != proto.ABILITY_SLOTS:
+            raise ValueError(
+                f"Exactly {proto.ABILITY_SLOTS} ability slots are required."
+            )
+        ability_bytes = b"".join(
+            proto.ABILITY_SLOT.pack(*slot) for slot in self.abilities
+        )
+        return proto.AVATAR_BLOCK.pack(
+            self.timestamp,
+            self.unk_004,
+            self.level,
+            self.name_raw,
+            self.unk_100,
+            *self.attributes,
+            *self.resistances,
+            *self.speeds,
+            ability_bytes,
+            self.face_id,
+            self.copper,
+            self.silver,
+            self.gold,
+            self.unk_188,
+            self.unk_196,
+            self.experience,
+            self.unk_204,
+            self.list_version,
+            record_count,
+        )
+
+    @property
+    def name(self) -> str:
+        """In-game display name (NUL-terminated UTF-16LE buffer)."""
+        text = self.name_raw.decode(proto.STRING_ENCODING, "surrogatepass")
+        return text.split("\x00", 1)[0]
+
+    @name.setter
+    def name(self, value: str) -> None:
+        if not value:
+            raise ValueError("Avatar name must not be empty.")
+        if len(value) > proto.NAME_MAX_CHARS:
+            raise ValueError(
+                f"Avatar name is limited to {proto.NAME_MAX_CHARS} characters."
+            )
+        encoded = value.encode(proto.STRING_ENCODING)
+        self.name_raw = encoded.ljust(proto.NAME_BUFFER_SIZE, b"\x00")
+
+    @property
+    def saved_at(self) -> datetime:
+        return datetime.fromtimestamp(self.timestamp, tz=timezone.utc)
+
+    @property
+    def trained_abilities(self) -> list[tuple[int, int, int]]:
+        return [a for a in self.abilities if a != proto.EMPTY_ABILITY]
+
+
+def _read_prefix_string(payload: bytes, offset: int) -> tuple[str, int]:
+    """Reads a uint32-counted UTF-16LE string; returns (text, next offset)."""
+    (count,) = proto.PREFIX_COUNT.unpack_from(payload, offset)
+    start = offset + proto.PREFIX_COUNT.size
+    end = start + 2 * count
+    if end > len(payload):
+        raise SavegameFormatError(f"String at 0x{offset:04X} overruns payload.")
+    text = payload[start:end].decode(proto.STRING_ENCODING, "surrogatepass")
+    return text, end
+
+
+def _pack_prefix_string(text: str) -> bytes:
+    encoded = text.encode(proto.STRING_ENCODING, "surrogatepass")
+    return proto.PREFIX_COUNT.pack(len(encoded) // 2) + encoded
+
+
+@dataclass
+class Savegame:
+    """A fully parsed SpellForce 1 character savegame."""
+
+    header: ContainerHeader
+    slot_label: str
+    save_path: str
+    avatar: Avatar
+    records: list[ItemRecord] = field(default_factory=list)
+
+    # --- Parsing / serialization -------------------------------------------
+
+    @classmethod
+    def from_bytes(cls, raw: bytes) -> "Savegame":
+        header = ContainerHeader.unpack(raw)
+        compressed = raw[proto.CONTAINER_HEADER_SIZE :]
+        if header.compressed_size != len(compressed):
+            raise SavegameFormatError(
+                f"Header says {header.compressed_size} compressed bytes, "
+                f"file has {len(compressed)}."
+            )
+        try:
+            payload = zlib.decompress(compressed)
+        except zlib.error as e:
+            raise SavegameFormatError(f"Decompression failed: {e}") from e
+        if header.decompressed_size != len(payload):
+            raise SavegameFormatError(
+                f"Header says {header.decompressed_size} decompressed bytes, "
+                f"payload has {len(payload)}."
+            )
+        return cls.from_payload(header, payload)
+
+    @classmethod
+    def from_payload(
+        cls, header: ContainerHeader, payload: bytes
+    ) -> "Savegame":
+        slot_label, offset = _read_prefix_string(payload, 0)
+        save_path, anchor = _read_prefix_string(payload, offset)
+        if anchor + proto.AVATAR_BLOCK_SIZE > len(payload):
+            raise SavegameFormatError("Payload ends inside the avatar block.")
+        avatar, count = Avatar.unpack(payload, anchor)
+        records_start = anchor + proto.OFF_RECORDS
+        records_end = records_start + count * proto.ITEM_RECORD_SIZE
+        if records_end != len(payload):
+            raise SavegameFormatError(
+                f"{count} records end at 0x{records_end:04X}, "
+                f"payload ends at 0x{len(payload):04X}."
+            )
+        records = [
+            ItemRecord.unpack(
+                payload, records_start + i * proto.ITEM_RECORD_SIZE
+            )
+            for i in range(count)
+        ]
+        return cls(header, slot_label, save_path, avatar, records)
+
+    @classmethod
+    def from_file(cls, filepath: str | os.PathLike[str]) -> "Savegame":
+        path = Path(filepath)
+        if not path.exists():
+            raise FileNotFoundError(f"Savegame not found: {path}")
+        return cls.from_bytes(path.read_bytes())
+
+    def payload(self) -> bytes:
+        """Serializes the decompressed payload."""
+        return b"".join(
+            (
+                _pack_prefix_string(self.slot_label),
+                _pack_prefix_string(self.save_path),
+                self.avatar.pack(len(self.records)),
+                *(r.pack() for r in self.records),
+            )
+        )
+
+    def to_bytes(self) -> bytes:
+        """Serializes the full file; header sizes are recomputed."""
+        payload = self.payload()
+        compressed = zlib.compress(payload, proto.ZLIB_LEVEL)
+        self.header.compressed_size = len(compressed)
+        self.header.decompressed_size = len(payload)
+        return self.header.pack() + compressed
+
+    def write(self, filepath: str | os.PathLike[str]) -> None:
+        Path(filepath).write_bytes(self.to_bytes())
+
+    # --- Derived values ------------------------------------------------------
+
+    @property
+    def anchor(self) -> int:
+        """Absolute payload offset P of the avatar block."""
+        return 8 + 2 * (len(self.slot_label) + len(self.save_path))
+
+    @property
+    def records_offset(self) -> int:
+        return self.anchor + proto.OFF_RECORDS
+
+    def records_in(self, container: int) -> list[ItemRecord]:
+        return [r for r in self.records if r.container == container]
+
+    # --- Edits ---------------------------------------------------------------
+
+    def set_file_identity(self, filepath: str | os.PathLike[str]) -> None:
+        """Points the embedded slot label and path at a new file name.
+
+        The game stores ``<file stem>`` as the slot label and the absolute
+        Windows path of the file; both are length-prefixed, so P shifts.
+        """
+        filename = Path(filepath).name
+        self.slot_label = Path(filename).stem
+        directory = ntpath.dirname(self.save_path)
+        self.save_path = (
+            ntpath.join(directory, filename) if directory else filename
+        )
+
+    def unequip_all(self) -> int:
+        """Moves equipped items into the backpack, like the game does.
+
+        Equipped records become backpack records in the first free cells,
+        in equipment order; the backpack group stays first in the list.
+        Reproduces Wild Fox ``Sold`` -> ``Unequip`` byte for byte.
+        Returns the number of moved items.
+        """
+        equipped = self.records_in(proto.CONTAINER_EQUIPMENT)
+        if not equipped:
+            return 0
+        backpack = self.records_in(proto.CONTAINER_BACKPACK)
+        used = {r.slot for r in backpack}
+        free_cells = (cell for cell in range(0x10000) if cell not in used)
+        for record in equipped:
+            record.container = proto.CONTAINER_BACKPACK
+            record.slot = next(free_cells)
+        backpack.extend(equipped)
+        others = [
+            r
+            for r in self.records
+            if r.container
+            not in (proto.CONTAINER_BACKPACK, proto.CONTAINER_EQUIPMENT)
+        ]
+        self.records = backpack + others
+        return len(equipped)
+
+    def remove_items(
+        self, containers: set[int], item_ids: set[int]
+    ) -> list[ItemRecord]:
+        """Removes records of the given ids from the given containers."""
+        removed = [
+            r
+            for r in self.records
+            if r.container in containers and r.item_id in item_ids
+        ]
+        removed_ids = {id(r) for r in removed}
+        self.records = [r for r in self.records if id(r) not in removed_ids]
+        return removed
+
+
+# ---------------------------------------------------------------------------
+# Domain mapping (CharacterBuild <-> ability slots)
+# ---------------------------------------------------------------------------
+
+_SCHOOL_BY_ID: dict[int, str] = {v: k for k, v in SAVEGAME_SCHOOL_IDS.items()}
+
+
+def ability_name(school_id: int, subtype: int) -> str | None:
+    """Maps an ability slot to its school or specialization name."""
+    school = _SCHOOL_BY_ID.get(school_id)
+    if school is None:
+        return None
+    if subtype == proto.SCHOOL_SUBTYPE:
+        return school
+    for spec in SCHOOL_TREE[school]:
+        if SAVEGAME_SUBTYPE_IDS.get(spec) == subtype:
+            return spec
+    return None
+
+
+def build_from_avatar(avatar: Avatar) -> CharacterBuild:
+    """Converts a parsed avatar into a simulator ``CharacterBuild``."""
+    stats = dict(zip(proto.ATTRIBUTE_ORDER, avatar.attributes))
+    build = CharacterBuild(name=avatar.name or "Avatar", level=avatar.level)
+    build.invested_attributes = {
+        attr: max(0, value - BASE_ATTRIBUTE_VALUE)
+        for attr, value in stats.items()
+    }
+    for school_id, subtype, rank in avatar.trained_abilities:
+        name = ability_name(school_id, subtype)
+        if name in build.schools:
+            build.schools[name] = rank
+        elif name in build.specializations:
+            build.specializations[name] = rank
+    return build
+
+
+def encode_abilities(
+    build: CharacterBuild,
+    current: list[tuple[int, int, int]] | None = None,
+) -> list[tuple[int, int, int]]:
+    """Encodes trained schools/specializations into the 10 ability slots.
+
+    Abilities already present in ``current`` keep their slot order (only
+    the rank changes), so re-injecting an unchanged build is a no-op. New
+    abilities follow, each school before its specializations; the game
+    accepts any order (see ``sfproto1``).
+    """
+    wanted: dict[tuple[int, int], int] = {}
+    for school, rank in build.schools.items():
+        if rank <= 0:
+            continue
+        school_id = SAVEGAME_SCHOOL_IDS[school]
+        wanted[(school_id, proto.SCHOOL_SUBTYPE)] = rank
+        for spec in SCHOOL_TREE.get(school, []):
+            spec_rank = build.specializations.get(spec, 0)
+            if spec_rank > 0:
+                wanted[(school_id, SAVEGAME_SUBTYPE_IDS[spec])] = spec_rank
+    kept = [(t, s) for t, s, _ in (current or []) if (t, s) in wanted]
+    order = kept + [key for key in wanted if key not in kept]
+    slots = [(t, s, wanted[(t, s)]) for t, s in order]
+    orphan_specs = [
+        spec
+        for school, specs in SCHOOL_TREE.items()
+        if build.schools.get(school, 0) <= 0
+        for spec in specs
+        if build.specializations.get(spec, 0) > 0
+    ]
+    if orphan_specs:
+        raise ValueError(
+            "Specializations without a trained school: "
+            + ", ".join(orphan_specs)
+        )
+    if len(slots) > proto.ABILITY_SLOTS:
+        raise ValueError(
+            f"Build needs {len(slots)} ability slots; the save has "
+            f"{proto.ABILITY_SLOTS}."
+        )
+    return slots + [proto.EMPTY_ABILITY] * (proto.ABILITY_SLOTS - len(slots))
+
+
+def orphaned_combat_abilities(
+    save: Savegame, build: CharacterBuild
+) -> list[ItemRecord]:
+    """Spellbook/castbar combat abilities whose school the build lacks."""
+    containers = (proto.CONTAINER_SPELLBOOK, proto.CONTAINER_CASTBAR)
+    return [
+        r
+        for r in save.records
+        if r.container in containers
+        and r.item_id in proto.COMBAT_ABILITY_SCHOOLS
+        and build.schools.get(proto.COMBAT_ABILITY_SCHOOLS[r.item_id], 0) <= 0
+    ]
+
+
+# ---------------------------------------------------------------------------
+# High-level API (GUI / CLI)
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -48,260 +504,134 @@ class SavegameMetadata:
     install_path: str
     level: int
     experience: int
-    stats: Dict[str, int] = field(default_factory=dict)
-    abilities: List[Tuple[str, int]] = field(default_factory=list)
-    equipped_items: List[Tuple[int, str, int]] = field(default_factory=list)
+    stats: dict[str, int] = field(default_factory=dict)
+    abilities: list[tuple[str, int]] = field(default_factory=list)
+    equipped_items: list[tuple[int, str, int]] = field(default_factory=list)
+    money: tuple[int, int, int] = (0, 0, 0)  # gold, silver, copper
+    payload_size: int = 0
+    saved_at: datetime | None = None
 
 
 class SavegameHandler:
-    """Authoritative in-place parser and serializer for SpellForce 1 character saves."""
+    """Authoritative parser and serializer for SpellForce 1 character saves."""
 
     @classmethod
     def read_savegame(
         cls, filepath: str
-    ) -> Tuple[CharacterBuild, SavegameMetadata]:
-        """Reads a .sav file using fixed-offset decoding."""
-        if not os.path.exists(filepath):
-            raise FileNotFoundError(f"Savegame not found: {filepath}")
-
-        with open(filepath, "rb") as f:
-            raw = f.read()
-
-        if len(raw) < 36 or raw[:4] != b"\x12\xdd\x72\xdd":
-            raise ValueError("Invalid SpellForce 1 savegame signature.")
-
-        payload = zlib.decompress(raw[36:])
-
-        # 1. Read Avatar Name from fixed buffer at 0x00DA
-        name_raw = payload[OFFSET_AVATAR_NAME : OFFSET_AVATAR_NAME + 64]
-        # Null-terminated UTF-16LE string
-        null_pos = 0
-        for i in range(0, len(name_raw) - 1, 2):
-            if name_raw[i] == 0 and name_raw[i + 1] == 0:
-                null_pos = i
-                break
-        name = (
-            name_raw[:null_pos].decode("utf-16le", errors="ignore")
-            if null_pos > 0
-            else "Avatar"
-        )
-
-        # 2. Extract Character Level & Experience
-        level = payload[OFFSET_LEVEL] if len(payload) > OFFSET_LEVEL else 50
-        xp = struct.unpack_from("<I", payload, OFFSET_EXPERIENCE)[0]
-
-        # 3. Extract the 7 Primary Attributes from fixed offset 0x013A
-        stats_raw = struct.unpack_from("<7H", payload, OFFSET_STATS)
-        stats_dict = {
-            stat_name: val
-            for stat_name, val in zip(SAVEGAME_STAT_ORDER, stats_raw)
-        }
-
-        # 4. Extract 10 Ability Slots (3 bytes each) from fixed offset 0x0156
-        id_to_school = {v: k for k, v in SAVEGAME_SCHOOL_IDS.items()}
-        schools_dict = {s: 0 for s in SCHOOL_TREE}
-        specs_dict = {
-            spec: 0 for specs in SCHOOL_TREE.values() for spec in specs
-        }
-        abilities_list = []
-
-        for i in range(10):
-            slot_off = OFFSET_ABILITIES + (i * 3)
-            s_type, s_sub, s_rank = payload[slot_off : slot_off + 3]
-            if s_type != 0xFF:
-                school_name = id_to_school.get(s_type)
-                if school_name:
-                    if s_sub == 0:
-                        schools_dict[school_name] = s_rank
-                        abilities_list.append((school_name, s_rank))
-                    else:
-                        spec_name = None
-                        for sp, sub_id in SAVEGAME_SUBTYPE_IDS.items():
-                            if (
-                                sub_id == s_sub
-                                and sp in SCHOOL_TREE[school_name]
-                            ):
-                                spec_name = sp
-                                break
-                        if spec_name:
-                            specs_dict[spec_name] = s_rank
-                            abilities_list.append((spec_name, s_rank))
-
-        # 5. Extract Equipped Items (Slots 0..7) from fixed offset 0x01AE
-        equipped = []
-        for slot_idx in range(8):
-            item_rec_off = OFFSET_EQUIPMENT + (slot_idx * 10)
-            item_id = struct.unpack_from("<H", payload, item_rec_off + 3)[0]
-            slot_label = (
-                EQUIPMENT_SLOT_NAMES[slot_idx]
-                if slot_idx < len(EQUIPMENT_SLOT_NAMES)
-                else f"Slot {slot_idx}"
+    ) -> tuple[CharacterBuild, SavegameMetadata]:
+        """Reads a .sav file into a build plus display metadata."""
+        save = Savegame.from_file(filepath)
+        avatar = save.avatar
+        abilities = [
+            (ability_name(t, s) or f"Unknown ({t}, {s})", rank)
+            for t, s, rank in avatar.trained_abilities
+        ]
+        equipped = [
+            (
+                r.slot,
+                proto.EQUIPMENT_SLOT_NAMES.get(r.slot, f"Slot {r.slot}"),
+                r.item_id,
             )
-            equipped.append((slot_idx, slot_label, item_id))
-
-        build = CharacterBuild(
-            name=name,
-            level=level,
-            invested_attributes={
-                attr: max(
-                    0,
-                    stats_dict.get(attr, BASE_ATTRIBUTE_VALUE)
-                    - BASE_ATTRIBUTE_VALUE,
-                )
-                for attr in stats_dict
-            },
-            schools=schools_dict,
-            specializations=specs_dict,
-        )
-
+            for r in save.records_in(proto.CONTAINER_EQUIPMENT)
+        ]
         metadata = SavegameMetadata(
             filepath=filepath,
-            profile_name=name,
-            install_path=filepath,
-            level=level,
-            experience=xp,
-            stats=stats_dict,
-            abilities=abilities_list,
+            profile_name=avatar.name,
+            install_path=save.save_path,
+            level=avatar.level,
+            experience=avatar.experience,
+            stats=dict(zip(proto.ATTRIBUTE_ORDER, avatar.attributes)),
+            abilities=abilities,
             equipped_items=equipped,
+            money=(avatar.gold, avatar.silver, avatar.copper),
+            payload_size=len(save.payload()),
+            saved_at=avatar.saved_at,
         )
+        return build_from_avatar(avatar), metadata
 
-        return build, metadata
+    @classmethod
+    def apply_build(
+        cls,
+        save: Savegame,
+        build: CharacterBuild,
+        target_name: str | None = None,
+        unequip_gear: bool = True,
+        money: tuple[int, int, int] | None = None,
+        experience: int | None = None,
+    ) -> list[ItemRecord]:
+        """Writes a build into a parsed save in memory.
+
+        ``money`` is (gold, silver, copper). ``experience`` is required when
+        the level changes: the XP table is not decoded yet, and a level the
+        XP does not reach is the prime suspect for "Player data is invalid".
+        Returns the orphaned combat-ability records that were removed.
+        """
+        avatar = save.avatar
+        level = max(1, min(50, build.level))
+        if experience is None and level != avatar.level:
+            raise ValueError(
+                f"Level changes from {avatar.level} to {level}: pass the "
+                "experience for the new level (e.g. taken from a real save "
+                "at that level), or use a template save at that level."
+            )
+
+        avatar.name = (target_name or build.name).strip() or "Avatar"
+        avatar.level = level
+        avatar.attributes = [
+            BASE_ATTRIBUTE_VALUE + build.invested_attributes.get(attr, 0)
+            for attr in proto.ATTRIBUTE_ORDER
+        ]
+        avatar.abilities = encode_abilities(build, avatar.abilities)
+        if experience is not None:
+            avatar.experience = experience
+        if money is not None:
+            avatar.gold, avatar.silver, avatar.copper = money
+
+        orphans = orphaned_combat_abilities(save, build)
+        save.remove_items(
+            {proto.CONTAINER_SPELLBOOK, proto.CONTAINER_CASTBAR},
+            {r.item_id for r in orphans},
+        )
+        if unequip_gear:
+            save.unequip_all()
+        return orphans
 
     @classmethod
     def inject_build(
         cls,
         source_sav_path: str,
         build: CharacterBuild,
-        target_name: Optional[str] = None,
+        target_name: str | None = None,
         unequip_gear: bool = True,
-        output_sav_path: Optional[str] = None,
+        output_sav_path: str | None = None,
+        money: tuple[int, int, int] | None = None,
+        experience: int | None = None,
     ) -> str:
-        """Injects a CharacterBuild in-place, preserving fixed 5,239-byte alignment."""
-        with open(source_sav_path, "rb") as f:
-            raw = f.read()
+        """Injects a CharacterBuild into a copy of a template save.
 
-        payload = bytearray(zlib.decompress(raw[36:]))
-        expected_len = len(payload)
-
-        profile_name = (
-            target_name.strip() if target_name else build.name.strip()
-        ) or "Avatar"
-
-        # 1. Overwrite Save Slot Name at 0x0004 (Keep exact 21 UTF-16 chars = 42 bytes without clipping ~AUTOSAVE)
-        clean_name = profile_name[:12]
-        slot_label = f"{clean_name}~AUTOSAVE".ljust(21)
-        slot_label_utf16 = slot_label.encode("utf-16le")[:42]
-        payload[0x0004 : 0x0004 + 42] = slot_label_utf16
-
-        # 2. Overwrite In-Game Avatar Display Name at 0x00DA (78-byte zero-padded buffer)
-        name_utf16 = profile_name.encode("utf-16le")[:64]
-        payload[OFFSET_AVATAR_NAME : OFFSET_AVATAR_NAME + 78] = b"\x00" * 78
-        payload[OFFSET_AVATAR_NAME : OFFSET_AVATAR_NAME + len(name_utf16)] = (
-            name_utf16
+        The output defaults to ``<name>~AUTOSAVE.sav`` next to the source;
+        an existing output file is backed up to ``.bak`` first.
+        """
+        save = Savegame.from_file(source_sav_path)
+        cls.apply_build(
+            save,
+            build,
+            target_name=target_name,
+            unequip_gear=unequip_gear,
+            money=money,
+            experience=experience,
         )
 
-        # 3. Overwrite Level at 0x00D9
-        payload[OFFSET_LEVEL] = max(1, min(50, build.level))
-
-        # 4. Overwrite the 7 Stats at 0x013A (Strict Alphabetical Sequence)
-        for idx, stat_name in enumerate(SAVEGAME_STAT_ORDER):
-            stat_val = BASE_ATTRIBUTE_VALUE + build.invested_attributes.get(
-                stat_name, 0
-            )
-            struct.pack_into("<H", payload, OFFSET_STATS + (idx * 2), stat_val)
-
-        # 5. Overwrite Abilities at 0x0156 (Parent immediately followed by its children)
-        ability_tuples = []
-        for school, rank in build.schools.items():
-            if rank > 0:
-                s_id = SAVEGAME_SCHOOL_IDS.get(school, 0)
-                # Append parent school
-                ability_tuples.append((s_id, 0, rank))
-                # Group child specializations directly after their parent school
-                for spec in SCHOOL_TREE.get(school, []):
-                    spec_rank = build.specializations.get(spec, 0)
-                    if spec_rank > 0:
-                        sub_id = SAVEGAME_SUBTYPE_IDS.get(spec, 0)
-                        ability_tuples.append((s_id, sub_id, spec_rank))
-
-        for slot_idx in range(10):
-            slot_off = OFFSET_ABILITIES + (slot_idx * 3)
-            if slot_idx < len(ability_tuples):
-                t, s, r = ability_tuples[slot_idx]
-                payload[slot_off : slot_off + 3] = bytes([t, s, r])
-            else:
-                payload[slot_off : slot_off + 3] = b"\xff\xff\xff"
-
-        # 6. Scrub Orphaned Combat Spells (IDs 3207..3215) if Combat Arts are no longer trained
-        has_heavy_combat = build.schools.get("Heavy Combat Arts", 0) > 0
-        has_light_combat = build.schools.get("Light Combat Arts", 0) > 0
-        has_range_combat = build.schools.get("Range Combat Arts", 0) > 0
-
-        combat_spells_to_clear = set()
-        if not has_heavy_combat:
-            combat_spells_to_clear.update(
-                [3207, 3208, 3209, 3210]
-            )  # Warcry, Benefactions, Patronize, Endurance
-        if not has_light_combat:
-            combat_spells_to_clear.update(
-                [3211, 3212, 3213, 3214]
-            )  # Berserk, Blessing, Shelter, Durability
-        if not has_range_combat:
-            combat_spells_to_clear.update([3215, 3216])  # Trueshot, Salvo
-
-        if combat_spells_to_clear:
-            for spell_id in combat_spells_to_clear:
-                pat = struct.pack("<H", spell_id)
-                # Search after abilities array up to end of payload
-                pos = OFFSET_ABILITIES + 30
-                while True:
-                    pos = payload.find(pat, pos)
-                    if pos == -1:
-                        break
-                    # Zero out the orphaned spell reference
-                    payload[pos : pos + 2] = b"\x00\x00"
-                    pos += 2
-
-        # 7. Overwrite Experience at 0x018F (3,070,000 XP for Level 50)
-        target_xp = 3070000 if build.level >= 50 else 455000
-        struct.pack_into("<I", payload, OFFSET_EXPERIENCE, target_xp)
-
-        # 8. Safe Unequip Routine (Zero out Avatar Slots 0..7 at 0x01AE)
-        if unequip_gear:
-            for slot_idx in range(8):
-                item_rec_off = OFFSET_EQUIPMENT + (slot_idx * 10)
-                struct.pack_into("<HHH", payload, item_rec_off + 3, 0, 0, 0)
-
-        # Enforce invariant: payload must not drift by even 1 byte
-        assert len(payload) == expected_len, (
-            f"Payload size drifted: {len(payload)} != {expected_len}"
-        )
-
-        # 8. Recompress with zlib level 9
-        compressed = zlib.compress(bytes(payload), level=9)
-
-        # 9. Update Container Header (PRESERVE Chunk ID at 0x18 and Flags at 0x1E)
-        header = bytearray(raw[:36])
-        struct.pack_into(
-            "<I", header, 0x1A, len(compressed)
-        )  # 4-byte compressed size
-        struct.pack_into(
-            "<I", header, 0x20, len(payload)
-        )  # 4-byte uncompressed size (5,239)
-
-        # 10. Determine Output File Path
         if output_sav_path:
             out_file = output_sav_path
         else:
-            out_filename = f"{profile_name}~AUTOSAVE.sav"
+            out_filename = f"{save.avatar.name}~AUTOSAVE.sav"
             out_file = os.path.join(
                 os.path.dirname(source_sav_path), out_filename
             )
 
+        save.set_file_identity(out_file)
         if os.path.exists(out_file):
             shutil.copy2(out_file, out_file + ".bak")
-
-        with open(out_file, "wb") as f:
-            f.write(header + compressed)
-
+        save.write(out_file)
         return out_file

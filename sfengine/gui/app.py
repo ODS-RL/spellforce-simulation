@@ -1907,7 +1907,8 @@ class SpellForceSimulatorApp(tk.Tk):
             f"=== SAVEGAME AVATAR: {meta.profile_name} ===",
             f"File: {os.path.basename(meta.filepath)}",
             f"Level: {meta.level} | Experience: {meta.experience:,} XP",
-            f"Format: Fixed-Offset Binary (5,239 B)",
+            f"Money: {meta.money[0]}g {meta.money[1]}s {meta.money[2]}c"
+            f" | Payload: {meta.payload_size:,} B",
             "",
             "--- Primary Attributes (Binary Order) ---",
         ]
@@ -1920,7 +1921,7 @@ class SpellForceSimulatorApp(tk.Tk):
         for idx, (ab_name, rank) in enumerate(meta.abilities, 1):
             save_lines.append(f"  Slot #{idx:02d}: {ab_name} (Rank {rank})")
 
-        save_lines.append("\n--- Equipped Paper Doll (Slots 0..7) ---")
+        save_lines.append("\n--- Equipped Items (Container 0x02) ---")
         for slot_idx, slot_name, item_id in meta.equipped_items:
             save_lines.append(
                 f"  Slot {slot_idx} [{slot_name:<26}]: ItemID = 0x{item_id:04X} ({item_id})"
