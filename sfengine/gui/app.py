@@ -1907,7 +1907,7 @@ class SpellForceSimulatorApp(tk.Tk):
             f"=== SAVEGAME AVATAR: {meta.profile_name} ===",
             f"File: {os.path.basename(meta.filepath)}",
             f"Level: {meta.level} | Experience: {meta.experience:,} XP",
-            f"Engine Anchor (P): 0x{meta.anchor_p:04X}",
+            f"Format: Fixed-Offset Binary (5,239 B)",
             "",
             "--- Primary Attributes (Binary Order) ---",
         ]
